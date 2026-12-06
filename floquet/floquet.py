@@ -209,6 +209,32 @@ class FloquetAnalysis(Serializable):
         one-to-one are the overlaps recomputed on the host, for scipy's assignment.
         Following the branches through the amplitudes is then cheap bookkeeping.
         """
+        order, excitation = self.branch_order(floquet_modes)
+        return self.sort_by_branch(order, quasienergies, excitation)
+
+    @staticmethod
+    def sort_by_branch(
+        order: np.ndarray, quasienergies: np.ndarray, excitation: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Mean excitations and quasienergies ordered by branch (see branch_order)."""
+        num_omega_d, num_amps = order.shape[:2]
+        ordered_quasienergies = np.take_along_axis(np.asarray(quasienergies), order, axis=-1)
+
+        # mean excitation is model specific, e.g. per subsystem for multi-mode systems.
+        # shape (num_omega_d, num_amps, ..., hilbert_dim), with ... set by model.mean_excitation
+        order = order.reshape(num_omega_d, num_amps, *[1] * (excitation.ndim - 3), -1)
+        avg_excitation = np.take_along_axis(excitation, order, axis=-1)
+        return avg_excitation, ordered_quasienergies
+
+    def branch_order(self, floquet_modes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Follow the branches of the Blais branch analysis through the amplitudes.
+
+        Returns:
+            order: order[w, a, i] is the mode at amplitude a on branch i, where branch i
+                starts from bare state i. Shape `(num_omega_d, num_amps, hilbert_dim)`.
+            excitation: model.mean_excitation of the modes, in their unsorted order.
+                Shape `(num_omega_d, num_amps, ..., hilbert_dim)`.
+        """
         num_omega_d, num_amps = floquet_modes.shape[:2]
         # (writable) host copies, which are small
         assignment, excitation = (np.array(x) for x in _branch_steps(self.model, floquet_modes))
@@ -229,16 +255,11 @@ class FloquetAnalysis(Serializable):
         for amp_idx in range(num_amps):
             branch = np.take_along_axis(assignment[:, amp_idx], branch, axis=-1)
             order[:, amp_idx] = branch
+        return order, excitation
 
-        ordered_quasienergies = np.take_along_axis(np.asarray(quasienergies), order, axis=-1)
-
-        # mean excitation is model specific, e.g. per subsystem for multi-mode systems.
-        # shape (num_omega_d, num_amps, ..., hilbert_dim), with ... set by model.mean_excitation
-        order = order.reshape(num_omega_d, num_amps, *[1] * (excitation.ndim - 3), -1)
-        avg_excitation = np.take_along_axis(excitation, order, axis=-1)
-        return avg_excitation, ordered_quasienergies
-
-    def run(self, filepath: str | None = None) -> dict:
+    def run(
+        self, filepath: str | None = None, floquet_solution: tuple | None = None
+    ) -> dict:
         """Perform floquet analysis over range of amplitudes and drive frequencies.
 
         This function largely performs two calculations. The first is the Xiao analysis
@@ -264,6 +285,9 @@ class FloquetAnalysis(Serializable):
         the threshold (due to ac Stark shift) even in the absence of any resonances.
         We thus use the fit from the previous range of drive amplitudes as our new bare
         state.
+
+        floquet_solution, if given, is the (floquet_modes, quasienergies) of
+        compute_floquet_grid for this model, which is then not solved again.
         """
         # print(self)
         start_time = time.time()
@@ -275,7 +299,9 @@ class FloquetAnalysis(Serializable):
 
         # Solve the Floquet problem for all the drive parameters. The Floquet modes stay
         # on the device; only the quantities derived from them are transferred.
-        f_modes, f_energies = compute_floquet_grid(self.model, options=self.options)
+        if floquet_solution is None:
+            floquet_solution = compute_floquet_grid(self.model, options=self.options)
+        f_modes, f_energies = floquet_solution
         solve_time = time.time()
 
         # Blais branch analysis. Independent of the fit ranges, so done in one pass.

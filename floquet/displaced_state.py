@@ -21,15 +21,31 @@ class DisplacedState:
             state indices
         state_indices: States of interest
         options: Options used
+        bare_states: Bare states of state_indices for each drive frequency, if they are
+            not the basis states model.bare_state_array()[state_indices]. For instance
+            to fit in a basis that does not depend on the drive frequency. The Floquet
+            modes passed to the methods below must then be in the same basis.
+            Shape: `(num_omega_d, num_states, hilbert_dim)`.
     """
 
     def __init__(
-        self, hilbert_dim: int, model: Model, state_indices: list, options: Options
+        self,
+        hilbert_dim: int,
+        model: Model,
+        state_indices: list,
+        options: Options,
+        bare_states: np.ndarray | None = None,
     ):
         self.hilbert_dim = hilbert_dim
         self.model = model
         self.state_indices = state_indices
         self.options = options
+        if bare_states is not None:
+            assert bare_states.shape == (
+                len(model.omega_d_values), len(state_indices), hilbert_dim
+            )
+            bare_states = jnp.asarray(bare_states)
+        self.bare_states = bare_states
         self.exponent_pairs = self._create_exponent_pairs()
 
         omega_ds = model.omega_d_values
@@ -174,13 +190,22 @@ class DisplacedState:
         # Compute the perturbation, based on the given coefficients.
         result = jnp.einsum("wat,sht->wash", _poly_terms, jnp.asarray(coefficients))
 
-        # Add the perturbation to the bare state. Bare states are defined by the model.
-        # Get only the states corresponding to state_indices, broadcast over all
-        # omega_ds and amps.
-        result = result + self.model.bare_state_array()[self.state_indices, :]
+        # Add the perturbation to the bare state, broadcast over all amps (and omega_ds,
+        # if the bare states do not depend on omega_d).
+        result = result + self._bare_states(omega_d_idxs)[..., None, :, :]
 
         # Normalize
         return result / jnp.linalg.norm(result, axis=-1, keepdims=True)
+
+    def _bare_states(self, omega_d_idxs: tuple[int, int] = (0, None)) -> jnp.ndarray:
+        """Bare states of state_indices in the drive frequency range omega_d_idxs.
+
+        Shape: `(num_omega_ds, num_states, hilbert_dim)`, or `(num_states, hilbert_dim)`
+        if they are the basis states for all drive frequencies.
+        """
+        if self.bare_states is None:
+            return jnp.asarray(self.model.bare_state_array()[self.state_indices, :])
+        return self.bare_states[omega_d_idxs[0] : omega_d_idxs[1]]
 
     def _create_poly_terms(self) -> np.ndarray:
         r"""Compute a tensor of polynomial terms $\omega_d^{k_0} * \Omega_d^{k_1}$.
@@ -196,15 +221,19 @@ class DisplacedState:
         We truncate the fit if e.g. there is only a single frequency value to scan over
         but the fit is nominally set to order four. We additionally eliminate the
         constant term that should always be either zero or one.
+
+        The amplitude exponents run from 1 to cutoff_amp - 1, or to cutoff_amp if
+        options.fit_include_max_amp_order.
         """
         cutoff_omega_d = min(len(self.model.omega_d_values), self.options.fit_cutoff)
         cutoff_amp = min(len(self.model.drive_amplitudes), self.options.fit_cutoff)
+        max_amp_exponent = cutoff_amp if self.options.fit_include_max_amp_order else cutoff_amp - 1
         # Generate all combinations of indices.
         # Remove amplitude-independent terms (i.e. when the exponent for the amp == 0).
         # This is enforced by the fact the states have to agree at zero drive strength.
         idx_exp_map = np.stack(
             np.meshgrid(
-                np.arange(cutoff_omega_d), np.arange(1, cutoff_amp), indexing="ij"
+                np.arange(cutoff_omega_d), np.arange(1, max_amp_exponent + 1), indexing="ij"
             ),
             axis=-1,
         ).reshape(-1, 2)
@@ -226,17 +255,18 @@ class DisplacedStateFit(DisplacedState):
 
     def displaced_states_fit(
         self,
-        ovlp_with_bare_states: np.ndarray,
+        ovlp_with_bare_states: np.ndarray | None,
         floquet_modes: np.ndarray,
         omega_d_idxs: tuple[int, int] = (0, None),
         amp_idxs: tuple[int, int] = (0, None),
+        mask: np.ndarray | None = None,
     ) -> np.ndarray:
         """Perform a fit for the indicated range, ignoring specified modes.
 
         We loop over all states in state_indices and perform the fit for a given
         amplitude range. We ignore floquet modes (not included in the fit) where
         the corresponding value in ovlp_with_bare_states is below the threshold
-        specified in options.
+        specified in options, or, if given, where mask is False.
 
         If options.fit_freq_chunk is smaller than the number of drive frequencies, the
         fit is performed online, reading fit_freq_chunk drive frequencies at a time
@@ -254,11 +284,18 @@ class DisplacedStateFit(DisplacedState):
                 frequency range. Selects all `self.model.omega_d_values` by default.
             amp_idxs: Indices specifying the lower and upper bound of the amplitude
                 range. Selects all self.model.drive_amplitudes by default.
+            mask: Points to include in the fit. If given, it is used instead of
+                thresholding ovlp_with_bare_states, which may then be None. Can also be
+                an h5py Dataset.
+                Shape: `(num_omega_d_in_range, num_amps_in_range, num_states)`.
 
         Returns:
             Optimized fit coefficients.
                 Shape: `(num_states, hilbert_dim, num_fit_terms)`.
         """
+        if (ovlp_with_bare_states is None) == (mask is None):
+            raise ValueError("Pass exactly one of ovlp_with_bare_states and mask")
+
         # Required poly_terms
         poly_terms = self.poly_terms[
             omega_d_idxs[0] : omega_d_idxs[1], amp_idxs[0] : amp_idxs[1], :
@@ -267,7 +304,8 @@ class DisplacedStateFit(DisplacedState):
         freq_chunk = self.options.fit_freq_chunk
         if freq_chunk is not None and freq_chunk < floquet_modes.shape[0]:
             return self._displaced_states_fit_online(
-                ovlp_with_bare_states, floquet_modes, poly_terms, freq_chunk
+                ovlp_with_bare_states, floquet_modes, poly_terms, freq_chunk, mask,
+                self._bare_states(omega_d_idxs),
             )
 
         # read h5py Datasets into (device) memory for the fit over all points
@@ -276,8 +314,9 @@ class DisplacedStateFit(DisplacedState):
         # Only fit states that we think haven't run into a transition,
         # and those within the specified bounds
         # mask.shape = (num_omega_ds, num_amps, num_state_indices).
-        mask = jnp.asarray(ovlp_with_bare_states) > self.options.overlap_cutoff
+        mask = self._fit_mask(ovlp_with_bare_states, mask, slice(None))
 
+        bare_states = self._bare_states(omega_d_idxs)
         coeffs = np.zeros(
             (len(self.state_indices), self.hilbert_dim, self.exponent_pairs.shape[-1]),
             dtype=complex,
@@ -292,6 +331,7 @@ class DisplacedStateFit(DisplacedState):
                 mask=mask[..., arr_idx],
                 state_index=state_idx,
                 poly_terms=poly_terms,
+                bare_state=bare_states[..., arr_idx, :],
             )
 
         # TODO: return mask, other fit data
@@ -303,6 +343,8 @@ class DisplacedStateFit(DisplacedState):
         floquet_modes: np.ndarray,
         poly_terms: np.ndarray,
         freq_chunk: int,
+        mask: np.ndarray | None = None,
+        bare_states: jnp.ndarray | None = None,
     ) -> np.ndarray:
         """Fit chunks of freq_chunk drive frequencies one after the other.
 
@@ -332,14 +374,18 @@ class DisplacedStateFit(DisplacedState):
         num_omega_ds = floquet_modes.shape[0]
         for start in range(0, num_omega_ds, freq_chunk):
             chunk = slice(start, min(start + freq_chunk, num_omega_ds))
-            mask = jnp.asarray(ovlp_with_bare_states[chunk]) > self.options.overlap_cutoff
+            chunk_mask = self._fit_mask(ovlp_with_bare_states, mask, chunk)
             modes = jnp.asarray(floquet_modes[chunk])
+            # per-frequency bare states (num_omega_ds, num_states, hilbert_dim) are
+            # chunked like the modes
+            chunk_bare = bare_states[chunk] if bare_states.ndim == 3 else bare_states
             for arr_idx, state_idx in enumerate(self.state_indices):
                 chunk_poly_terms, chunk_states, fitted, too_big = self._points_to_fit(
                     target_states=modes[..., arr_idx, :],
-                    mask=mask[..., arr_idx],
+                    mask=chunk_mask[..., arr_idx],
                     state_index=state_idx,
                     poly_terms=poly_terms[chunk],
+                    bare_state=chunk_bare[..., arr_idx, :],
                 )
                 num_points[arr_idx] += fitted.sum()
                 num_outliers[arr_idx] += too_big.sum()
@@ -361,15 +407,28 @@ class DisplacedStateFit(DisplacedState):
             )
         return coeffs
 
+    def _fit_mask(
+        self,
+        ovlp_with_bare_states: np.ndarray | None,
+        mask: np.ndarray | None,
+        chunk: slice,
+    ) -> jnp.ndarray:
+        """Points to fit for the drive frequencies in chunk: the given mask, or else the
+        overlaps above options.overlap_cutoff."""
+        if mask is not None:
+            return jnp.asarray(mask[chunk], dtype=bool)
+        return jnp.asarray(ovlp_with_bare_states[chunk]) > self.options.overlap_cutoff
+
     def _fit_for_state_idx(
         self,
         target_states: np.ndarray,
         mask: np.ndarray,
         state_index: int,
         poly_terms: np.ndarray,
+        bare_state: jnp.ndarray,
     ) -> tuple[np.ndarray, bool]:
         masked_poly_terms, masked_states_to_fit, fitted, too_big = self._points_to_fit(
-            target_states, mask, state_index, poly_terms
+            target_states, mask, state_index, poly_terms, bare_state
         )
         num_points, num_outliers = int(fitted.sum()), int(too_big.sum())
         return self._solve_fit(
@@ -387,12 +446,17 @@ class DisplacedStateFit(DisplacedState):
         mask: jnp.ndarray,
         state_index: int,
         poly_terms: jnp.ndarray,
+        bare_state: jnp.ndarray,
     ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
         """Polynomial terms and deviations from the bare state of the points to fit.
 
-        Points that are not fitted (masked out, or outliers) are kept as zero rows rather
-        than removed. Zero rows do not change the least-squares solution, and keep the
-        shapes fixed, so the device does not recompile for every mask.
+        Points that are not fitted (masked out, or outliers if options.fit_drop_outliers)
+        are kept as zero rows rather than removed. Zero rows do not change the
+        least-squares solution, and keep the shapes fixed, so the device does not
+        recompile for every mask.
+
+        bare_state has shape `(num_omega_ds, hilbert_dim)`, or `(hilbert_dim,)` if it
+        does not depend on the drive frequency.
 
         Returns:
             masked_poly_terms: Shape `(num_amp_freq_pairs, num_fit_terms)`.
@@ -407,13 +471,16 @@ class DisplacedStateFit(DisplacedState):
         # For the poly_terms matrix, the cols index the fit terms.
         # For states, the cols index the hilbert_dim
         poly_terms = poly_terms.reshape(-1, num_fit_terms)
-        target_states = target_states.reshape(-1, self.hilbert_dim)
 
         # Fit the difference between the target states and the bare states
-        states_to_fit = target_states.at[:, state_index].add(-1.0)
+        if bare_state.ndim == 2:
+            bare_state = bare_state[:, None, :]
+        states_to_fit = (jnp.asarray(target_states) - bare_state).reshape(-1, self.hilbert_dim)
 
         # ignore any values that are too large
         too_big = mask_flat & jnp.any(jnp.abs(states_to_fit) > 1, axis=-1)
+        if not self.options.fit_drop_outliers:
+            too_big = jnp.zeros_like(too_big)
         fitted = mask_flat & ~too_big
 
         return (

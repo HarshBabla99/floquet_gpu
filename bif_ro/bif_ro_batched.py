@@ -14,9 +14,9 @@ import jax
 import numpy as np
 
 import floquet as ft
-from floquet.compute_floquet import compute_floquet_grid
 from floquet.utils.file_io import open_h5_for_writing, write_datasets
 
+from bif_ro_floquet import BifurcationROAnalysis
 from bif_ro_model import BifurcationROSystem
 from params import params, tpi
 
@@ -24,6 +24,24 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Bifurcation readout Floquet simulation")
 
     # The physics parameters are in params.py
+    p.add_argument("--omega_r_ghz", type=float, nargs=3, default=None,
+                   metavar=("MIN", "MAX", "NUM"),
+                   help="override params.py's resonator frequencies with linspace(MIN, MAX, NUM) GHz")
+    p.add_argument("--photon_nums", type=float, nargs=2, default=None, metavar=("MAX", "NUM"),
+                   help="override params.py's photon numbers with linspace(0, MAX, NUM)")
+    p.add_argument("--resonator_dim", type=int, default=None,
+                   help="override params.py's resonator truncation")
+    p.add_argument("--transmon_dim", type=int, default=None,
+                   help="override params.py's transmon truncation")
+
+    # run one of several independent chunks of the resonator frequencies
+    p.add_argument("--num_freq_chunks", type=int, default=1,
+                   help="split the resonator frequencies into this many contiguous chunks")
+    p.add_argument("--freq_chunk", type=int, default=0,
+                   help="index of the chunk to run (0-based), e.g. the SLURM array task id")
+    p.add_argument("--setup_only", type=int, default=0,
+                   help="flag to only solve for the system parameters, save them and stop")
+
     # drive frequency batches
     p.add_argument("--freqs_per_batch", type=int, required=True,
                    help="number of drive frequencies per batch")
@@ -31,18 +49,18 @@ def parse_args() -> argparse.Namespace:
     # Floquet analysis options
     p.add_argument("--amp_chunk", type=int, default=4,
                    help="number of drive amplitudes solved at once on the GPU")
-    p.add_argument("--fit_range_fraction", type=float, default=1.0,
-                   help="fraction of the drive amplitudes to simultaneously fit the displaced state")
     p.add_argument("--fit_cutoff", type=int, default=8,
-                   help="number of terms in the displaced state fit")
-    p.add_argument("--overlap_cutoff", type=float, default=0.8,
-                   help="cutoff for the overlap between the Floquet modes and the bare states, to specify the modes included within the fit")
+                   help="maximum total order of the displaced state fit polynomial")
+    p.add_argument("--diff_width", type=int, default=3,
+                   help="amplitude steps over which a jump in the transmon excitation is detected")
+    p.add_argument("--excitation_change", type=float, default=1.2,
+                   help="rise in the transmon excitation over diff_width steps that counts as a jump")
     p.add_argument("--max_steps", type=int, default=30_000,
                    help="max steps for the sesolve")
     p.add_argument("--fit_freq_chunk", type=int, default=100,
-                   help="number of drive frequencies per chunk for the online refit over the full range")
+                   help="number of drive frequencies per chunk for the online fit over the full range")
     p.add_argument("--keep_floquet_modes", type=int, default=0,
-                   help="flag to save the Floquet modes in the final file")
+                   help="flag to save the tracked (initial) and identified (final) Floquet modes in the final file")
 
     # files
     p.add_argument("--work_dir", type=Path, required=True,
@@ -80,11 +98,36 @@ def frequency_batches(num_freqs: int, freqs_per_batch: int) -> list[slice]:
 def main() -> None:
     args = parse_args()
     t_start = time.time()
+    if args.omega_r_ghz is not None:
+        lo, hi, num = args.omega_r_ghz
+        params["omega_r_values"] = tpi * np.linspace(lo, hi, int(num))
+    if args.photon_nums is not None:
+        nbar_max, num = args.photon_nums
+        params["photon_nums"] = np.linspace(0, nbar_max, int(num))
+    if args.resonator_dim is not None:
+        params["resonator_dim"] = args.resonator_dim
+    if args.transmon_dim is not None:
+        params["transmon_dim"] = args.transmon_dim
+
+    # Contiguous chunk of the frequency grid. Each chunk is an independent run: its own
+    # parameter solve, fit and output file. The chunks of one grid together cover it.
+    if not 0 <= args.freq_chunk < args.num_freq_chunks:
+        raise ValueError("need 0 <= freq_chunk < num_freq_chunks")
+    all_omega_r = params["omega_r_values"]
+    params["omega_r_values"] = np.array_split(all_omega_r, args.num_freq_chunks)[args.freq_chunk]
+    if args.num_freq_chunks > 1:
+        print(f"frequency chunk {args.freq_chunk + 1} of {args.num_freq_chunks}: "
+              f"{len(params['omega_r_values'])} of {len(all_omega_r)} frequencies", flush=True)
 
     # Build the system: solve for the bare parameters at every resonator frequency
     system = BifurcationROSystem(**params)
     subsystem_dims = system.hilbert_dim[:-1]
     print(f"system set up in {time.time() - t_start:.1f} s | {memory_report()}", flush=True)
+    ok = system.param_solve_ok
+    print(f"\t parameter solve accepted at {np.count_nonzero(ok)} of {len(ok)} frequencies; "
+          f"g/2pi = {system.g_optimized[ok].min() / tpi:.3f} to {system.g_optimized[ok].max() / tpi:.3f} GHz, "
+          f"bare K/2pi = {system.kerr_optimized[ok].min() / tpi * 1e3:.4f} to "
+          f"{system.kerr_optimized[ok].max() / tpi * 1e3:.4f} MHz", flush=True)
 
     # Compare the dressed parameters to the targets (first resonator frequency)
     omega_q, omega_r, alpha_q, kerr, chi = system.dressed_parameters[0] / tpi
@@ -121,15 +164,14 @@ def main() -> None:
         flush=True,
     )
 
-    # Floquet options
+    # Floquet options. The last two reproduce the fit of the original (CPU) bif_ro code.
     options = ft.Options(
-        fit_range_fraction=args.fit_range_fraction,
         fit_cutoff=args.fit_cutoff,
-        overlap_cutoff=args.overlap_cutoff,
         max_steps=args.max_steps,
-        save_floquet_modes=True,
         amp_chunk=args.amp_chunk,
         fit_freq_chunk=args.fit_freq_chunk,
+        fit_include_max_amp_order=True,
+        fit_drop_outliers=False,
     )
 
     # Creating working directory, path to store final results and to store the temp ones
@@ -149,15 +191,22 @@ def main() -> None:
     result_datasets = {
         "quasienergies": new_dataset("scalars"),
         "avg_excitation": new_dataset("excitations"),
+        "mask": new_dataset("overlaps", "bool"),
+        "displaced_state_overlaps": new_dataset("overlaps"),
     }
-    scratch_datasets = {
-        "displaced_state_overlaps": new_dataset("overlaps")
-    }
+    scratch_datasets = {}
 
-    # we need the Floquet modes in scratch,
-    # but write them to the final dataset directly, if specified
-    modes_datasets = result_datasets if args.keep_floquet_modes else scratch_datasets
-    modes_datasets["floquet_modes"] = new_dataset("states", "c16")
+    # The fit needs the tracked modes, so they are kept in scratch, or written to the
+    # final file directly (with the identified modes of the final pass), if specified
+    if args.keep_floquet_modes:
+        result_datasets["floquet_modes_initial"] = new_dataset("states", "c16")
+        result_datasets["floquet_modes_final"] = new_dataset("states", "c16")
+    else:
+        scratch_datasets["floquet_modes_initial"] = new_dataset("states", "c16")
+
+    # A setup-only run saves just the parameters below
+    if args.setup_only:
+        result_datasets, scratch_datasets = {}, {}
 
     # save the parameters
     static_params = {
@@ -165,6 +214,8 @@ def main() -> None:
         "subsystem_dims": subsystem_dims,
         "num_batches": num_batches,
         "freqs_per_batch": n_freq_per_batch,
+        "freq_chunk": args.freq_chunk,
+        "num_freq_chunks": args.num_freq_chunks,
     } | {k: v for k, v in params.items() if k not in ("omega_r_values", "photon_nums")}
     drive_params = {
         "omega_r_values": system.omega_r_values,
@@ -180,6 +231,8 @@ def main() -> None:
         "undriven_evals": system.undriven_evals,
         "assignment_idxs": system.assignment_idxs,
         "dressed_parameters": system.dressed_parameters,
+        "param_solve_ok": system.param_solve_ok,
+        "param_residuals": system.param_residuals,
     }
 
     # Open two files, one for the results and another as scratch
@@ -196,74 +249,15 @@ def main() -> None:
         write_datasets(result_file.create_group("system_params"), system_params)
         write_datasets(
             result_file.create_group("args"),
-            {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+            {k: str(v) if isinstance(v, Path) or v is None else v for k, v in vars(args).items()},
         )
 
-        # iterate through batches
-        for b, sl in enumerate(batch_slices):
-            # run this batch, but don't save results
-            t_b = time.time()
-            model = system.model(sl)
-            t_model = time.time() - t_b
-            data = ft.FloquetAnalysis(
-                model, state_indices=state_indices, options=options
-            ).run(filepath=None)
-
-            # qenergies and avg_excitations go directly to the final result
-            result_file["quasienergies"][sl] = data["quasienergies"]
-            result_file["avg_excitation"][sl] = data["avg_excitation"]
-
-            # displaced_state_overlaps are stored in scratch, for the final mask
-            scratch_file["displaced_state_overlaps"][sl] = data["displaced_state_overlaps"]
-
-            # Floquet modes are saved to the relevant dataset
-            modes_file["floquet_modes"][sl] = data["floquet_modes"]
-
-            del data, model
-
-            print(
-                f"batch {b + 1}/{num_batches} done in {time.time() - t_b:.1f} s "
-                f"(model built in {t_model:.1f} s, "
-                f"compiled grid versions: {compute_floquet_grid._cache_size()}) "
-                f"| {memory_report()}",
-                flush=True,
+        if not args.setup_only:
+            analysis = BifurcationROAnalysis(
+                system, state_indices, options,
+                diff_width=args.diff_width, excitation_change=args.excitation_change,
             )
-
-        # refit the displaced states across the full frequency range
-        # The fit only needs the drive grid and the bare states. These are the identity
-        # in the dressed basis of every frequency, so a diagonal placeholder H0 suffices.
-        t_fit = time.time()
-        full_model = ft.Model(
-            np.zeros((hilbert_dim, hilbert_dim)), np.zeros((hilbert_dim, hilbert_dim)),
-            omega_d_values=system.omega_d_values, drive_amplitudes=system.drive_amplitudes,
-        )
-        displaced_state = ft.DisplacedStateFit(
-            hilbert_dim=hilbert_dim, model=full_model,
-            state_indices=state_indices, options=options,
-        )
-        # pass the h5py datasets, so the online fit only reads one chunk at a time
-        floquet_modes = modes_file["floquet_modes"]
-        ovlps_for_mask = scratch_file["displaced_state_overlaps"]
-        full_fit = displaced_state.displaced_states_fit(ovlps_for_mask, floquet_modes)
-
-        # compute overlaps with displaced states, one chunk of frequencies at a time
-        displaced_state_overlaps = np.empty((n_freq, n_amp, n_states))
-        for start in range(0, n_freq, args.fit_freq_chunk):
-            stop = min(start + args.fit_freq_chunk, n_freq)
-            displaced_state_overlaps[start:stop] = (
-                displaced_state.overlap_with_displaced_states(
-                    full_fit, floquet_modes, omega_d_idxs=(start, stop)
-                )
-            )
-
-        write_datasets(result_file, {
-            "fit_data": full_fit,
-            "fit_ok": displaced_state.fit_ok,
-            "displaced_state_overlaps": displaced_state_overlaps,
-        })
-
-        print(f"\nfull-range refit done in {time.time() - t_fit:.1f} s | {memory_report()}",
-              flush=True)
+            analysis.run(batch_slices, result_file, modes_file, report=memory_report)
 
     scratch_path.unlink()
     print(f"finished in {(time.time() - t_start) / 60:.1f} min -> {result_path} "

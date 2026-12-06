@@ -14,9 +14,9 @@ ZETA_END=0.50
 ZETA_NUM=41
 
 # ALPHA_TILDE range (ALPHA_TILDE_NUM values, inclusive of both ends)
-ALPHA_TILDE_START=0.010
-ALPHA_TILDE_END=0.026
-ALPHA_TILDE_NUM=5
+ALPHA_TILDE_START=0.030
+ALPHA_TILDE_END=0.050
+ALPHA_TILDE_NUM=6
 
 # Hilbert space sizes
 CUTOFF=200      # basis states for initial diagonalization
@@ -46,7 +46,7 @@ MAX_STEPS=30000
 KEEP_FLOQUET_MODES=0
 
 # Results (project NFS space; written only at the end of each task)
-SAVE_ROOT=/home/hkb7/project_pi_sp979/hkb7/dust/ist_gpu2
+SAVE_ROOT=/home/hkb7/project_pi_sp979/hkb7/dust/ist_gpu
 
 
 # ===========================

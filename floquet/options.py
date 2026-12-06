@@ -20,6 +20,8 @@ class Options(Serializable):
         rtol = 1e-8,
         amp_chunk: int = 4,
         fit_freq_chunk: int | None = None,
+        fit_include_max_amp_order: bool = False,
+        fit_drop_outliers: bool = True,
         default_eigh: str | None = None,
         retry_eigh: str | None = "JACOBI",
     ):
@@ -69,6 +71,14 @@ class Options(Serializable):
             raise ValueError(f"Must have fit_freq_chunk > 0 but got {fit_freq_chunk}")
         self.fit_freq_chunk = fit_freq_chunk
 
+        # The displaced state fit includes amplitude exponents 1 to fit_cutoff - 1 by
+        # default. If True, the exponent fit_cutoff is included too, i.e. the pure
+        # amplitude term of total order fit_cutoff (as in the original bif_ro code).
+        self.fit_include_max_amp_order = fit_include_max_amp_order
+
+        # Whether the fit discards points where any component of (mode - bare state)
+        # exceeds 1 in magnitude.
+        self.fit_drop_outliers = fit_drop_outliers
 
         # On GPU, JAX's default Hermitian eigensolver for matrices larger than 32 x 32
         # occasionally fails to converge. If it fails, then JAX then silently returns NaN. 
