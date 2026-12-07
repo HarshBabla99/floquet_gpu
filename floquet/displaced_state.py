@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import warnings
+from collections.abc import Iterable, Iterator
 
 import numpy as np
 
@@ -261,7 +262,6 @@ class DisplacedStateFit(DisplacedState):
                 Shape: `(num_states, hilbert_dim, num_fit_terms)`.
         """
 
-        drive_param_idxs = [slice(*omega_d_idxs), slice(*amp_idxs)]
         coeffs = np.zeros(
             (len(self.state_indices), self.hilbert_dim, self.exponent_pairs.shape[-1]),
             dtype=complex,
@@ -273,28 +273,47 @@ class DisplacedStateFit(DisplacedState):
         # Fit each state separately, since their masks may differ
         for arr_idx, state_idx in enumerate(self.state_indices):
             coeffs[arr_idx], self.fit_ok[arr_idx] = self._fit_for_state_idx(
-                target_states=floquet_modes[*drive_param_idxs, arr_idx, :],
-                ovlp_with_bare_states=ovlp_with_bare_states[*drive_param_idxs, arr_idx],
+                chunks=self._read_chunks(
+                    ovlp_with_bare_states, floquet_modes, arr_idx, omega_d_idxs, amp_idxs
+                ),
                 state_index=state_idx,
-                poly_terms=self.poly_terms[*drive_param_idxs,:],
             )
 
         # TODO: return mask, other fit data
         return coeffs
 
+    def _read_chunks(
+        self,
+        ovlp_with_bare_states: np.ndarray,
+        floquet_modes: np.ndarray,
+        arr_idx: int,
+        omega_d_idxs: tuple[int, int],
+        amp_idxs: tuple[int, int],
+    ) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Yield the poly terms, floquet modes and overlaps of one state, one chunk of
+        options.fit_omega_d_chunk_size drive frequencies at a time (all at once if
+        None). If the arrays are h5py Datasets, only the current chunk is read.
+        """
+        start, stop, _ = slice(*omega_d_idxs).indices(len(self.model.omega_d_values))
+        chunk_size = self.options.fit_omega_d_chunk_size or stop - start
+        amps = slice(*amp_idxs)
+        for chunk_start in range(start, stop, chunk_size):
+            omega_ds = slice(chunk_start, min(chunk_start + chunk_size, stop))
+            yield (
+                self.poly_terms[omega_ds, amps],
+                np.asarray(floquet_modes[omega_ds, amps, arr_idx]),
+                np.asarray(ovlp_with_bare_states[omega_ds, amps, arr_idx]),
+            )
+
     def _fit_for_state_idx(
         self,
-        target_states: np.ndarray,
-        ovlp_with_bare_states: np.ndarray,
+        chunks: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray]],
         state_index: int,
-        poly_terms: np.ndarray,
     ) -> tuple[np.ndarray, bool]:
         """The displaced state fit is a least-squares problem, which can be solved 
         using QR decomposition of poly_terms. Here, we keep a running QR 
         factorization, and solve the least-squares problem at the end."""
 
-        num_omega_ds = target_states.shape[0]
-        chunk_size = self.options.fit_omega_d_chunk_size or target_states.shape[0]
         num_fit_terms = self.exponent_pairs.shape[-1]
 
         # Bare state for the given state index (so we can fit the deviation)
@@ -305,14 +324,7 @@ class DisplacedStateFit(DisplacedState):
         q_dagger_times_states = np.zeros((0, self.hilbert_dim), dtype=complex)
         num_unmasked, num_outliers = 0, 0
 
-        for start in range(0, num_omega_ds, chunk_size):
-            omega_d_idxs_for_chunk = slice(start, min(start + chunk_size, num_omega_ds))
-
-            # Choose the poly terms, overlaps and modes within the chunk
-            poly = poly_terms[omega_d_idxs_for_chunk]
-            states = np.asarray(target_states[omega_d_idxs_for_chunk])
-            ovlps = np.asarray(ovlp_with_bare_states[omega_d_idxs_for_chunk])
-
+        for poly, states, ovlps in chunks:
             # Only fit modes that we think haven't run into a transition.
             # Also flatten the frequency and amplitude dimensions
             unmasked = (ovlps > self.options.overlap_cutoff).ravel()
@@ -340,7 +352,7 @@ class DisplacedStateFit(DisplacedState):
         if num_unmasked - num_outliers < num_fit_terms:
             warnings.warn(
                 "Not enough data points to fit. Returning zeros for the fit",
-                stacklevel=2,
+                stacklevel=3,
             )
             return np.zeros((self.hilbert_dim, num_fit_terms), dtype=complex), False
 
