@@ -239,12 +239,18 @@ class DisplacedStateFit(DisplacedState):
         the corresponding value in ovlp_with_bare_states is below the threshold
         specified in options.
 
+        Allows the coefficients to be fit in chunks of drive frequencies, to avoid
+        holding all floquet modes in memory at once. The chunk size is given by 
+        options.fit_omega_d_chunk_size. If it is None, all frequencies are fit at 
+        once.
+
         Parameters:
-            ovlp_with_bare_states: Overlap with bare states. Already trimmed to the
-                relevant range of frequencies and amplitudes.
-                Shape: `(num_omega_d_in_range, num_amps_in_range, num_states)`.
+            ovlp_with_bare_states: Overlap with bare states.
+                Shape: `(num_omega_ds, num_amps, num_states)`.
             floquet_modes: Floquet modes.
                 Shape: `(num_omega_ds, num_amps, num_states, hilbert_dim)`.
+                Both arrays can also be h5py Datasets, in which case only one chunk
+                is held in memory at a time.
             omega_d_idxs: Indices specifying the lower and upper bound of the drive
                 frequency range. Selects all `self.model.omega_d_values` by default.
             amp_idxs: Indices specifying the lower and upper bound of the amplitude
@@ -254,30 +260,23 @@ class DisplacedStateFit(DisplacedState):
             Optimized fit coefficients.
                 Shape: `(num_states, hilbert_dim, num_fit_terms)`.
         """
-        # Only fit states that we think haven't run into a transition,
-        # and those within the specified bounds
-        # mask.shape = (num_omega_ds, num_amps, num_state_indices).
-        mask = ovlp_with_bare_states > self.options.overlap_cutoff
 
-        # Required poly_terms
-        poly_terms = self.poly_terms[
-            omega_d_idxs[0] : omega_d_idxs[1], amp_idxs[0] : amp_idxs[1], :
-        ]
-
+        drive_param_idxs = [slice(*omega_d_idxs), slice(*amp_idxs)]
         coeffs = np.zeros(
             (len(self.state_indices), self.hilbert_dim, self.exponent_pairs.shape[-1]),
             dtype=complex,
         )
 
-        # Fit each state separately, since their masks may differ
         # fit_ok indicates if the fits were successful
         self.fit_ok = np.ones(len(self.state_indices), dtype=bool)
+
+        # Fit each state separately, since their masks may differ
         for arr_idx, state_idx in enumerate(self.state_indices):
             coeffs[arr_idx], self.fit_ok[arr_idx] = self._fit_for_state_idx(
-                target_states=floquet_modes[..., arr_idx, :],
-                mask=mask[..., arr_idx],
+                target_states=floquet_modes[*drive_param_idxs, arr_idx, :],
+                ovlp_with_bare_states=ovlp_with_bare_states[*drive_param_idxs, arr_idx],
                 state_index=state_idx,
-                poly_terms=poly_terms,
+                poly_terms=self.poly_terms[*drive_param_idxs,:],
             )
 
         # TODO: return mask, other fit data
@@ -286,51 +285,68 @@ class DisplacedStateFit(DisplacedState):
     def _fit_for_state_idx(
         self,
         target_states: np.ndarray,
-        mask: np.ndarray,
+        ovlp_with_bare_states: np.ndarray,
         state_index: int,
         poly_terms: np.ndarray,
     ) -> tuple[np.ndarray, bool]:
+        """The displaced state fit is a least-squares problem, which can be solved 
+        using QR decomposition of poly_terms. Here, we keep a running QR 
+        factorization, and solve the least-squares problem at the end."""
+
+        num_omega_ds = target_states.shape[0]
+        chunk_size = self.options.fit_omega_d_chunk_size or target_states.shape[0]
         num_fit_terms = self.exponent_pairs.shape[-1]
-        mask_flat = mask.ravel()
 
-        # Flatten and mask arrays. Resulting rows index masked amp-freq pairs.
-        # For the poly_terms matrix, the cols index the fit terms.
-        # For states, the cols index the hilbert_dim
-        masked_poly_terms = poly_terms.reshape(-1, num_fit_terms)[mask_flat]
-        masked_target_states = target_states.reshape(-1, self.hilbert_dim)[mask_flat]
+        # Bare state for the given state index (so we can fit the deviation)
+        bare_state = self.model.bare_state_array()[state_index, :]
 
-        # Bare states array (repeated for all amp-freq pairs)
-        # masked_bare_states = np.tile(
-        #     self.model.bare_state_array()[None, state_index, :],
-        #     (masked_target_states.shape[0], 1),
-        # )
+        # Accumulated R factor and Q^dagger @ states of the running QR factorization
+        r_matrix = np.zeros((0, num_fit_terms))
+        q_dagger_times_states = np.zeros((0, self.hilbert_dim), dtype=complex)
+        num_unmasked, num_outliers = 0, 0
 
-        # Fit the difference between the target states and the bare states
-        # masked_states_to_fit = masked_target_states - masked_bare_states
-        masked_states_to_fit = masked_target_states.copy()
-        masked_states_to_fit[:, state_index] -= 1.0
+        for start in range(0, num_omega_ds, chunk_size):
+            omega_d_idxs_for_chunk = slice(start, min(start + chunk_size, num_omega_ds))
 
-        # ignore any values that are too large
-        too_big = np.any(np.abs(masked_states_to_fit) > 1, axis=-1)
-        if too_big.any():
+            # Choose the poly terms, overlaps and modes within the chunk
+            poly = poly_terms[omega_d_idxs_for_chunk]
+            states = np.asarray(target_states[omega_d_idxs_for_chunk])
+            ovlps = np.asarray(ovlp_with_bare_states[omega_d_idxs_for_chunk])
+
+            # Only fit modes that we think haven't run into a transition.
+            # Also flatten the frequency and amplitude dimensions
+            unmasked = (ovlps > self.options.overlap_cutoff).ravel()
+            poly = poly.reshape(-1, num_fit_terms)[unmasked]
+            states = states.reshape(-1, self.hilbert_dim)[unmasked]
+
+            # Fit the deviation from the bare state, ignoring any that are too large
+            states -= bare_state[None, :]
+            outliers = np.any(np.abs(states) > 1, axis=-1)
+            poly, states = poly[~outliers], states[~outliers]
+            num_unmasked += unmasked.sum()
+            num_outliers += outliers.sum()
+
+            # Update the running QR factorization
+            q, r_matrix = np.linalg.qr(np.vstack([r_matrix, poly]))
+            q_dagger_times_states = q.conj().T @ np.vstack(
+                [q_dagger_times_states, states]
+            )
+
+        if num_outliers:
             warnings.warn(
-                f"Discarding {int(too_big.sum())} of {too_big.size} outlier points "
+                f"Discarding {num_outliers} of {num_unmasked} outlier points "
                 f"from the fit for state {state_index}.", stacklevel=3,
             )
-            masked_poly_terms   = masked_poly_terms[~too_big]
-            masked_states_to_fit = masked_states_to_fit[~too_big]
-
-        # Warn if not enough data points to fit
-        if masked_states_to_fit.shape[0] < num_fit_terms:
+        if num_unmasked - num_outliers < num_fit_terms:
             warnings.warn(
                 "Not enough data points to fit. Returning zeros for the fit",
-                stacklevel=3,
+                stacklevel=2,
             )
             return np.zeros((self.hilbert_dim, num_fit_terms), dtype=complex), False
 
-        # Simple linear fit: masked_states_to_fit = masked_poly_terms @ coefficients.T
+        # Simple linear fit: q_dagger_times_states = r_matrix @ coefficients.T
         try:
-            popt = np.linalg.lstsq(masked_poly_terms, masked_states_to_fit)[0].T
+            popt = np.linalg.lstsq(r_matrix, q_dagger_times_states)[0].T
             fit_ok = True
 
         except np.linalg.LinAlgError:

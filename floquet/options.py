@@ -12,6 +12,7 @@ class Options(Serializable):
         fit_range_fraction: float = 1.0,
         floquet_sampling_time_fraction: float = 0.0,
         fit_cutoff: int = 4,
+        fit_omega_d_chunk_size: int | None = None,
         overlap_cutoff: float = 0.8,
         max_steps: int = 30_000,
         num_cpus: int = 1,
@@ -61,6 +62,14 @@ class Options(Serializable):
         self.cayley_phi = 0
 
         self.amp_chunk = amp_chunk
+
+        # Number of drive frequencies read per chunk in the displaced state fit.
+        # None fits all points at once.
+        if fit_omega_d_chunk_size is not None and fit_omega_d_chunk_size < 1:
+            raise ValueError(
+                f"Must have fit_omega_d_chunk_size > 0 but got {fit_omega_d_chunk_size}"
+            )
+        self.fit_omega_d_chunk_size = fit_omega_d_chunk_size
 
 
         # On GPU, JAX's default Hermitian eigensolver for matrices larger than 32 x 32

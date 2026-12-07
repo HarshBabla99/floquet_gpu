@@ -43,6 +43,8 @@ class FloquetAnalysis(Serializable):
                     period.
                 - fit_cutoff (`int`, default: 4): Cutoff for the fit polynomial of the
                     displaced state.
+                - fit_omega_d_chunk_size (`int` or `None`, default: None): Number of drive
+                    frequencies for which to read and fit the floquet modes. If None, all frequencies are fit at once.
                 - overlap_cutoff (`float`, default: 0.8): Cutoff for fitting overlaps.
                     Floquet modes with overlap with the "bare" state below this cutoff
                     are not included in the fit (as they may be experiencing a
@@ -274,12 +276,12 @@ class FloquetAnalysis(Serializable):
 
             # ovlp_with_bare_states is used as a mask for the fit
             ovlp_with_bare_states = displaced_state.overlap_with_bare_states(
-                previous_coefficients, floquet_modes[:, amp_slice], amp_idx_0=amp_idxs[0]
+                previous_coefficients, floquet_modes, amp_idx_0=amp_idxs[0]
             )
             # Compute the fitted 'ideal' displaced state, excluding those
             # floquet modes experiencing resonances.
             new_coefficients = displaced_state.displaced_states_fit(
-                ovlp_with_bare_states, floquet_modes[:, amp_slice], amp_idxs=amp_idxs
+                ovlp_with_bare_states, floquet_modes, amp_idxs=amp_idxs
             )
             # Compute overlap of floquet modes with ideal displaced state using this
             # new fit. We use this data as the mask for when we compute the coefficients
